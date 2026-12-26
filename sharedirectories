@@ -1,0 +1,379 @@
+---
+# samba_share.yml
+# Ansible-playbook для настройки SMB/Samba-шары на Ubuntu/Debian.
+# Требуемые коллекции: community.general, ansible.posix
+# Запуск: ansible-playbook -i inventory.ini samba_share.yml -K
+
+- name: Настройка Samba-шары (идемпотентно, с интерактивным вводом)
+  hosts: all
+  become: yes
+  gather_facts: yes
+  collections:
+    - community.general
+    - ansible.posix
+
+  vars_prompt:
+    # 1. Режим выбора папки
+    - name: share_mode
+      prompt: "Выберите папку для расшаривания: [1] использовать существующую, [2] создать новую"
+      private: false
+      default: "1"
+
+    # 2-3. Путь к папке (существующей или новой)
+    - name: share_path
+      prompt: "Путь к папке для расшаривания (существующей или новой)"
+      private: false
+
+    # Владелец новой папки (используется только в режиме 2; пусто = smb_user)
+    - name: share_owner
+      prompt: "Имя Linux-пользователя-владельца новой папки (только для режима [2]; пусто = smb_user)"
+      private: false
+      default: ""
+
+    # 4. Права на расшариваемую папку
+    - name: share_permissions
+      prompt: "Права на папку в восьмеричном виде (например, 0775 или 775)"
+      private: false
+      default: "0775"
+
+    # 5. Права на домашнюю папку пользователя
+    - name: home_permissions
+      prompt: "Права на домашнюю папку пользователя (например, 0755 или 0700)"
+      private: false
+      default: "0755"
+
+    # 6. Samba-пользователь
+    - name: smb_user
+      prompt: "Имя Samba-пользователя (Linux-пользователь)"
+      private: false
+      default: "sambauser"
+
+    # 7. Пароль Samba-пользователя (скрытый ввод)
+    - name: smb_password
+      prompt: "Пароль для Samba-пользователя"
+      private: true
+
+    # 8. Имя шары в сети
+    - name: share_name
+      prompt: "Имя шары в сети (пусто = basename от share_path)"
+      private: false
+      default: ""
+
+    # 9. Разрешённая подсеть
+    - name: allowed_network
+      prompt: "Разрешённая подсеть (hosts allow)"
+      private: false
+      default: "10.0.0.0/24"
+
+  tasks:
+    # =========================================================
+    # 1. Валидация интерактивного ввода
+    # =========================================================
+    - name: Проверка допустимости share_mode
+      ansible.builtin.assert:
+        that:
+          - (share_mode | string) in ['1', '2']
+        fail_msg: "share_mode должен быть '1' или '2'. Получено: '{{ share_mode }}'"
+
+    - name: Проверка обязательных строковых параметров
+      ansible.builtin.assert:
+        that:
+          - (share_path | string) | length > 0
+          - (smb_user | string) | length > 0
+          - (smb_password | string) | length > 0
+          - (allowed_network | string) | length > 0
+        fail_msg: "share_path, smb_user, smb_password и allowed_network не должны быть пустыми"
+
+    - name: Проверка формата share_permissions
+      ansible.builtin.assert:
+        that:
+          - (share_permissions | string) is match('^0?[0-7]{3}$')
+        fail_msg: "share_permissions должна соответствовать ^0?[0-7]{3}$ (например, 0775 или 775). Получено: '{{ share_permissions }}'"
+
+    - name: Проверка формата home_permissions
+      ansible.builtin.assert:
+        that:
+          - (home_permissions | string) is match('^0?[0-7]{3}$')
+        fail_msg: "home_permissions должна соответствовать ^0?[0-7]{3}$ (например, 0755 или 700). Получено: '{{ home_permissions }}'"
+
+    - name: Нормализация прав и вычисление производных переменных
+      ansible.builtin.set_fact:
+        # Приводим к 4 цифрам: 775 -> 0775
+        share_permissions_norm: "{{ ('0' ~ (share_permissions | string)) if ((((share_permissions | string) | length) == 3)) else (share_permissions | string) }}"
+        home_permissions_norm: "{{ ('0' ~ (home_permissions | string)) if ((((home_permissions | string) | length) == 3)) else (home_permissions | string) }}"
+        # Имя шары по умолчанию = basename пути
+        effective_share_name: "{{ share_name if (((share_name | string) | length) > 0) else (share_path | basename) }}"
+        # Владелец новой папки по умолчанию = smb_user
+        effective_share_owner: "{{ share_owner if (((share_owner | string) | length) > 0) else smb_user }}"
+        # Маска файлов: убираем execute-биты из прав папки (7->6, 5->4, 3->2, 1->0)
+        share_create_mask: "{{ share_permissions_norm | regex_replace('7', '6') | regex_replace('5', '4') | regex_replace('3', '2') | regex_replace('1', '0') }}"
+
+    - name: Предупреждение о смене прав домашней директории
+      ansible.builtin.debug:
+        msg: >-
+          ВНИМАНИЕ: будут изменены права на домашнюю директорию пользователя
+          {{ smb_user }} на {{ home_permissions_norm }}.
+          Убедитесь, что это не нарушает политику безопасности.
+
+    # =========================================================
+    # 2. Проверка существования папки (режим 1)
+    # =========================================================
+    - name: Проверка существования share_path
+      ansible.builtin.stat:
+        path: "{{ share_path }}"
+      register: share_path_stat
+
+    - name: Проверка, что существующая папка (режим 1) существует и является директорией
+      ansible.builtin.assert:
+        that:
+          - share_path_stat.stat.exists
+          - share_path_stat.stat.isdir
+        fail_msg: "Режим [1]: путь {{ share_path }} не существует или не является директорией"
+      when: (share_mode | string) == '1'
+
+    # =========================================================
+    # 3. Установка пакетов Samba
+    # =========================================================
+    - name: Установка пакетов Samba
+      ansible.builtin.apt:
+        name:
+          - samba
+          - samba-common-bin
+          - smbclient
+        state: present
+        update_cache: yes
+
+    # =========================================================
+    # 4. Linux-пользователи
+    # =========================================================
+    - name: Получение сведений о пользователе smb_user
+      ansible.builtin.getent:
+        database: passwd
+        key: "{{ smb_user }}"
+        fail_key: false
+
+    - name: Создание Linux-пользователя smb_user (если отсутствует)
+      ansible.builtin.user:
+        name: "{{ smb_user }}"
+        shell: /usr/sbin/nologin
+        create_home: yes
+        state: present
+      when: smb_user not in (ansible_facts.getent_passwd | default({}))
+
+    - name: Проверка существования группы effective_share_owner (режим 2)
+      ansible.builtin.getent:
+        database: group
+        key: "{{ effective_share_owner }}"
+        fail_key: false
+      when:
+        - (share_mode | string) == '2'
+        - effective_share_owner != smb_user
+
+    - name: Создание группы effective_share_owner (режим 2, если отсутствует)
+      ansible.builtin.group:
+        name: "{{ effective_share_owner }}"
+        state: present
+      when:
+        - (share_mode | string) == '2'
+        - effective_share_owner != smb_user
+        - effective_share_owner not in (ansible_facts.getent_group | default({}))
+
+    - name: Получение сведений о пользователе effective_share_owner (режим 2)
+      ansible.builtin.getent:
+        database: passwd
+        key: "{{ effective_share_owner }}"
+        fail_key: false
+      when:
+        - (share_mode | string) == '2'
+        - effective_share_owner != smb_user
+
+    - name: Создание Linux-пользователя effective_share_owner (режим 2, если отсутствует)
+      ansible.builtin.user:
+        name: "{{ effective_share_owner }}"
+        group: "{{ effective_share_owner }}"
+        shell: /usr/sbin/nologin
+        create_home: yes
+        state: present
+      when:
+        - (share_mode | string) == '2'
+        - effective_share_owner != smb_user
+        - effective_share_owner not in (ansible_facts.getent_passwd | default({}))
+
+    - name: Добавление smb_user в группу владельца папки (режим 2)
+      ansible.builtin.user:
+        name: "{{ smb_user }}"
+        groups: "{{ effective_share_owner }}"
+        append: yes
+      when:
+        - (share_mode | string) == '2'
+        - effective_share_owner != smb_user
+
+    - name: Получение итоговых данных пользователя smb_user (домашняя директория)
+      ansible.builtin.getent:
+        database: passwd
+        key: "{{ smb_user }}"
+        fail_key: true
+
+    - name: Установка прав на домашнюю директорию smb_user
+      ansible.builtin.file:
+        path: "{{ ansible_facts.getent_passwd[smb_user][4] }}"
+        state: directory
+        mode: "{{ home_permissions_norm }}"
+
+    # =========================================================
+    # 5. Создание/настройка расшариваемой папки
+    # =========================================================
+    - name: Создание новой расшариваемой папки (режим 2)
+      ansible.builtin.file:
+        path: "{{ share_path }}"
+        state: directory
+        owner: "{{ effective_share_owner }}"
+        group: "{{ effective_share_owner }}"
+        mode: "{{ share_permissions_norm }}"
+      when: (share_mode | string) == '2'
+
+    - name: Применение прав на существующую папку (режим 1)
+      ansible.builtin.file:
+        path: "{{ share_path }}"
+        state: directory
+        mode: "{{ share_permissions_norm }}"
+      when: (share_mode | string) == '1'
+
+    # =========================================================
+    # 6. Конфигурация Samba
+    # =========================================================
+    - name: Создание каталога для drop-in конфигов Samba
+      ansible.builtin.file:
+        path: /etc/samba/smb.conf.d
+        state: directory
+        mode: "0755"
+
+    - name: Подключение drop-in конфигов в smb.conf (timestamped-бэкап при изменении)
+      ansible.builtin.lineinfile:
+        path: /etc/samba/smb.conf
+        line: "include = /etc/samba/smb.conf.d/*.conf"
+        insertafter: EOF
+        state: present
+        backup: yes
+      notify: restart smbd
+
+    - name: Создание конфигурации шары Samba из шаблона
+      ansible.builtin.template:
+        src: smb_share.conf.j2
+        dest: "/etc/samba/smb.conf.d/share_{{ effective_share_name }}.conf"
+        mode: "0644"
+        backup: yes
+      notify: restart smbd
+
+    # =========================================================
+    # 7. Samba-пользователь
+    # =========================================================
+    - name: Создание/обновление Samba-пользователя
+      community.general.smbpasswd:
+        name: "{{ smb_user }}"
+        password: "{{ smb_password }}"
+        state: present
+      no_log: true
+      notify: restart smbd
+
+    # =========================================================
+    # 8. Firewall (UFW)
+    # =========================================================
+    - name: Проверка наличия бинарника ufw
+      ansible.builtin.stat:
+        path: /usr/sbin/ufw
+      register: ufw_stat
+
+    - name: Открытие портов SMB (445/tcp и 139/tcp) в UFW
+      community.general.ufw:
+        rule: allow
+        port: "{{ item }}"
+        proto: tcp
+        from_ip: "{{ allowed_network }}"
+      loop:
+        - "445"
+        - "139"
+      when: ufw_stat.stat.exists
+
+    # =========================================================
+    # 9. Запуск служб
+    # =========================================================
+    - name: Запуск и включение smbd
+      ansible.builtin.systemd:
+        name: smbd
+        enabled: yes
+        state: started
+
+    - name: Запуск и включение nmbd
+      ansible.builtin.systemd:
+        name: nmbd
+        enabled: yes
+        state: started
+
+    - name: Применение обработчиков (перезапуск Samba до проверки)
+      ansible.builtin.meta: flush_handlers
+
+    # =========================================================
+    # 10. Валидация результата
+    # =========================================================
+    - name: Проверка синтаксиса конфигурации Samba (testparm -s)
+      ansible.builtin.command: testparm -s
+      register: testparm_result
+      changed_when: false
+      failed_when: false
+
+    - name: Проверка успешного прохождения testparm
+      ansible.builtin.assert:
+        that:
+          - testparm_result.rc == 0
+        fail_msg: >-
+          testparm обнаружил ошибки в конфигурации Samba.
+          STDERR: {{ testparm_result.stderr }}
+          STDOUT: {{ testparm_result.stdout }}
+
+    - name: Проверка активности службы smbd
+      ansible.builtin.command: systemctl is-active smbd
+      register: smbd_active
+      changed_when: false
+      failed_when: false
+
+    - name: Проверка, что smbd активна
+      ansible.builtin.assert:
+        that:
+          - (smbd_active.stdout | trim) == 'active'
+        fail_msg: >-
+          Служба smbd не активна. Текущий статус: '{{ smbd_active.stdout | trim }}'.
+          Код возврата: {{ smbd_active.rc }}
+
+    - name: Получение IP-адреса сервера для вывода
+      ansible.builtin.set_fact:
+        server_ip: "{{ ansible_default_ipv4.address | default(ansible_host) }}"
+
+    - name: Вывод итоговой информации о Samba-шаре
+      ansible.builtin.debug:
+        msg:
+          - "Samba-шара успешно настроена и проверена."
+          - "Имя шары: {{ effective_share_name }}"
+          - "Путь: {{ share_path }} (режим: {{ share_mode }}, права: {{ share_permissions_norm }})"
+          - "Владелец папки (для режима 2): {{ effective_share_owner }}"
+          - "Samba-пользователь: {{ smb_user }}"
+          - "Домашняя директория пользователя: {{ ansible_facts.getent_passwd[smb_user][4] }} (права: {{ home_permissions_norm }})"
+          - "Разрешённая сеть (hosts allow): {{ allowed_network }}"
+          - "IP сервера: {{ server_ip }}"
+          - "Windows: \\\\{{ server_ip }}\\{{ effective_share_name }}"
+          - "Linux (список шар): smbclient -L //{{ server_ip }} -U {{ smb_user }}"
+          - "Linux (вход): smbclient //{{ server_ip }}/{{ effective_share_name }} -U {{ smb_user }}"
+          - "Монтирование CIFS: sudo mount -t cifs //{{ server_ip }}/{{ effective_share_name }} /mnt/share -o username={{ smb_user }},vers=3.0"
+
+  handlers:
+    - name: restart smbd
+      ansible.builtin.systemd:
+        name: smbd
+        state: restarted
+        enabled: yes
+
+    - name: restart nmbd
+      ansible.builtin.systemd:
+        name: nmbd
+        state: restarted
+        enabled: yes
